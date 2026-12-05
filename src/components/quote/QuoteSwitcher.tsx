@@ -6,7 +6,7 @@ import BppBusinessQuoteForm from '@/components/quote/BppBusinessQuoteForm'
 // Insurance-type picker above both forms. Both forms are always in the markup (the inactive one is
 // `hidden`), so the Business form's field set is present in the served HTML.
 export default function QuoteSwitcher() {
-  const [lob, setLob] = useState<LOB>('Home')
+  const [lob, setLob] = useState<LOB>('Business')
   return (
     <div className="space-y-8">
       <div className="border-b border-outline-variant/40 focus-within:border-b-2 focus-within:border-gold transition-all">
