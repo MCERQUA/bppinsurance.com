@@ -14,8 +14,10 @@ import {
   GL_PERSONAL_ADV, GL_RENTED_PREMISES, GL_MEDICAL_EXPENSE, LOSS_LINES, OTHER_COVERAGES, SAFETY_ELEMENTS, POOL_FEATURES,
   RENT_EQUIPMENT_TYPES, TERMINATION_REASONS, YN_QUESTIONS, GENERAL_DETAILS, QUESTIONS_WITH_EXPLAIN, EXPLAIN_MAX,
   EXPLAIN_DEFAULT_MAX, MAX_LEN, SELECT_OPTIONS, detailName, emptyQuote, fieldsFor, ynKeysFor, resolveOptions,
-  sanitizeYn, validateQuote, oneYearAfter, type Flat, type QuoteOptions,
+  sanitizeYn, validateQuote, oneYearAfter, labelFor, type Flat, type QuoteOptions,
 } from '@/lib/quote/quoteSpec'
+import { PARTIAL_MESSAGE, statusFields } from '@/lib/quote/partial'
+import { loadQuoteDraft, saveQuoteDraft, clearQuoteDraft, type QuoteDraft } from '@/lib/quote/quoteDraft'
 
 export interface PrefaceQuestion {
   /** posted as `_info_<name>` */
@@ -122,6 +124,196 @@ export function QuoteForm(props: QuoteFormProps) {
   const errors = useMemo(() => validateQuote(sanitizeYn(v), new Date(), opts), [v, props.options, props.tradeTypeOptions]) // eslint-disable-line react-hooks/exhaustive-deps
   const pfErrors: Record<string, string> = {}
   for (const q of prefaceQs) if (q.required && !(pf[q.name] ?? '').trim()) pfErrors[`_info_${q.name}`] = `${q.label} is required`
+
+  // ---- partial send + on-device draft (batch 1 pilot for the shared wizard; the CCA
+  // pattern, proven live 2026-12-23). A partial is the visitor's "send what I have so
+  // far": the SAME payload shape as a complete send with the two _info keys appended;
+  // the FEIN is never drafted and never in a partial; complete sends are unchanged apart
+  // from carrying the status pair. The result shows under the pressed button and scrolls
+  // into view (block nearest, prefers-reduced-motion honored).
+  const SENSITIVE = ['fein'] // never drafted, never in a partial (host rule)
+  const [partialBtn, setPartialBtn] = useState<'idle' | 'sending' | 'sent'>('idle')
+  const [partialResult, setPartialResult] = useState<{ ok: boolean; text: string } | null>(null)
+  const [feinRestoreNote, setFeinRestoreNote] = useState(false) // a restore happened: FEIN was not saved
+  const [resume, setResume] = useState<QuoteDraft | null>(null)
+  const [resumeOpen, setResumeOpen] = useState(false)
+  const hydrated = useRef(false) // autosave stays off until the restore decision was made
+  const initialCoverage = useRef<string>('') // the preselected default, so a partial marks it
+  useEffect(() => { initialCoverage.current = v.coverageTypes ?? '' }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  const partialResultRef = useRef<HTMLDivElement | null>(null)
+
+  const nameGiven = (v.firstName ?? '').trim() !== '' && (v.lastName ?? '').trim() !== ''
+  const contactTyped = (v.phone ?? '').trim() !== '' || (v.email ?? '').trim() !== ''
+  const emailInvalid = (v.email ?? '').trim() !== '' && !!errors.email
+  const canPartial = nameGiven && contactTyped && !emailInvalid
+  const hasAnyAnswer = Object.entries(v).some(([k, val]) => k !== 'coverageTypes' && String(val ?? '').trim() !== '')
+
+  // The missing list comes from the COMPLETE validation (errors = validateQuote), never
+  // from a DOM walk: every still-empty field a complete send would refuse, in form order,
+  // with the render conditions respected (validateQuote only flags what a complete
+  // submission refuses). A ";" inside a label becomes "," in the list only; the visible
+  // label is unchanged.
+  const missingLabels = (): string[] => {
+    const SKIP = new Set(['name', 'yearBusinessStarted']) // merged/derived, not asked on the form
+    const labels: string[] = []
+    const seen = new Set<string>()
+    const add = (k: string) => {
+      if (SKIP.has(k) || seen.has(k) || !errors[k]) return
+      if (String(v[k] ?? '').trim() !== '') return // filled but format-invalid: not missing
+      seen.add(k)
+      const t = labelFor(k)
+      if (t && t !== k) labels.push(String(t).replace(/;/g, ','))
+    }
+    const main = [
+      'firstName', 'lastName', 'businessName', 'entityType', 'businessStartDate', 'fein', 'email', 'phone',
+      'address', 'city', 'state', 'zip', 'physicalAddress', 'physicalCity', 'physicalCounty', 'physicalState', 'physicalZip',
+      'locationDescription', 'premisesCityLimits', 'premisesInterest',
+      'businessDescription', 'tradeType', 'statesOfOperation', 'lastGrossSales', 'fullTimeEmployees', 'partTimeEmployees',
+      'usesSubcontractors', 'subsCarryInsurance', 'workSubcontractedDescription', 'lastSubcontractingCosts', 'workSubcontractedPercent',
+      'desiredEffectiveDate', 'glEachOccurrence', 'glGeneralAggregate', 'glProductsCompOpsAggregate', 'glPersonalAdvertisingInjury',
+      'glDamageToRentedPremises', 'glMedicalExpense', 'glTrigger', 'glAggregateAppliesTo', 'billingPlan',
+      'currentlyInsured', 'lossesLast3Years', 'lossCount', 'lossLineOfBusiness', 'lossDate', 'lossDescription',
+      'lossHistoryStatus', 'lossAmountPaid', 'lossAmountReserved', 'lossSubrogation',
+    ]
+    for (const k of main) add(k)
+    for (const key of ynKeys) {
+      add(`yn_${key}`)
+      if (QUESTIONS_WITH_EXPLAIN.includes(key)) add(`ynExplain_${key}`)
+      for (const f of GENERAL_DETAILS[key] ?? []) add(detailName(key, f.key))
+      if (key === 'coverageTerminated') { add('general_coverageTerminated__nonPayment'); add('general_coverageTerminated__conditionCorrectedDescription') }
+      if (key === 'safetyProgramsExist') { add('safetyProgramElements'); add('safetyOtherText') }
+      if (key === 'athleticTeams') for (const k of ['athleticSportDescription', 'athleticContactSport', 'athleticSponsorshipExtent', 'athleticTeamAgeGroup']) add(k)
+      if (key === 'swimmingPool') { add('poolConstruction'); add('poolSafetyFeatures') }
+      if (key === 'rentOrLoanEquipment') { add('rentEquipmentTypes'); add('rentEquipmentInstructionGiven') }
+      if (key === 'leaseEmployees') add('leaseEmployeesWorkersCompCarried')
+    }
+    for (const k of Object.keys(errors)) add(k) // anything outside render order (dynamic otherCoverageDetail_*)
+    for (const q of prefaceQs) if (q.required && !(pf[q.name] ?? '').trim()) labels.push(String(q.label).replace(/;/g, ','))
+    return labels
+  }
+
+  // Any answer change re-arms a Sent button.
+  useEffect(() => {
+    setPartialBtn(s => (s === 'sent' ? 'idle' : s))
+  }, [v, pf, lg])
+
+  // Bring the partial result into view when it appears.
+  useEffect(() => {
+    if (!partialResult) return
+    let behavior: ScrollBehavior = 'smooth'
+    try {
+      if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) behavior = 'auto'
+    } catch { /* keep smooth */ }
+    partialResultRef.current?.scrollIntoView({ block: 'nearest', behavior })
+  }, [partialResult])
+
+  // Draft restore: the visitor chooses; autosave stays off until they do.
+  useEffect(() => {
+    const d = loadQuoteDraft()
+    if (d && Object.keys(d.data).length > 0) {
+      setResume(d)
+      setResumeOpen(true)
+      return
+    }
+    hydrated.current = true
+  }, [])
+
+  // Autosave on every change. Canonical, preface and legacy answers are all drafted;
+  // sensitive keys are never saved; the draft expires after 30 days (checked on load)
+  // and is cleared after a full submit.
+  useEffect(() => {
+    if (!hydrated.current || status === 'ok') return
+    const flat: Record<string, string> = {}
+    for (const [k, val] of Object.entries(lg)) flat[k] = String(val ?? '')
+    for (const [k, val] of Object.entries(pf)) flat[`_info_${k}`] = String(val ?? '')
+    for (const [k, val] of Object.entries(v)) flat[k] = String(val ?? '')
+    saveQuoteDraft(flat, SENSITIVE)
+  }, [v, pf, lg, status])
+
+  const continueDraft = () => {
+    if (resume) {
+      const known = new Set(Object.keys({ ...emptyQuote(), ...(props.defaults as Flat) }))
+      const legacyNames = new Set(legacyQs.map(q => q.name))
+      const nextV: Record<string, string> = { ...v }
+      const nextPf: Record<string, string> = { ...pf }
+      const nextLg: Record<string, string> = { ...lg }
+      for (const [k, val] of Object.entries(resume.data)) {
+        if (SENSITIVE.includes(k)) continue // belt and braces: never saved either
+        if (k.startsWith('_info_')) { const qk = k.slice(6); if (prefaceQs.some(q => q.name === qk)) nextPf[qk] = val }
+        else if (legacyNames.has(k)) nextLg[k] = val
+        else if (known.has(k)) nextV[k] = val
+      }
+      setV(nextV as Flat); setPf(nextPf); setLg(nextLg)
+      setFeinRestoreNote(true) // sensitive values were never saved: the visitor must type them again
+    }
+    setResumeOpen(false)
+    setResume(null)
+    hydrated.current = true
+  }
+  const startOver = () => {
+    clearQuoteDraft()
+    setResumeOpen(false)
+    setResume(null)
+    hydrated.current = true
+  }
+
+  const sendPartial = async () => {
+    setBusy(true)
+    setPartialBtn('sending')
+    setPartialResult(null)
+    try {
+      const data = sanitizeYn({ ...v })
+      data.name = `${data.firstName} ${data.lastName}`.trim()
+      if (data.businessStartDate) data.yearBusinessStarted = data.businessStartDate.slice(0, 4)
+      if (!data.desiredExpirationDate && data.desiredEffectiveDate) data.desiredExpirationDate = oneYearAfter(data.desiredEffectiveDate)
+      if (data.yn_coverageTerminated === 'Yes')
+        for (const r of ['nonPayment', 'nonRenewal', 'agentStopRepresenting', 'underwriting', 'conditionCorrected']) {
+          const k = `general_coverageTerminated__${r}`; if (data[k] !== 'Yes') data[k] = 'No'
+        }
+      const feinTyped = (v.fein ?? '').trim() !== ''
+      for (const k of SENSITIVE) data[k] = '' // blanked BEFORE derive/legacy: no derived mirror can carry it
+      const payload: Record<string, string> = {}
+      for (const f of fieldsFor(opts)) payload[f] = data[f] ?? ''
+      for (const q of prefaceQs) payload[`_info_${q.name}`] = pf[q.name] ?? ''
+      if (props.deriveLegacy) Object.assign(payload, props.deriveLegacy(data))
+      for (const q of legacyQs) payload[q.name] = lg[q.name] ?? ''
+      if (attribution) { payload.traffic_source = attr.current.traffic_source; payload.landing_url = attr.current.landing_url }
+      Object.assign(payload, props.extraFields ?? {})
+      for (const k of SENSITIVE) payload[k] = '' // belt and braces: no partial ever carries a sensitive key
+      // a value the form preselected must not read as the visitor's own answer in a partial
+      if ((payload.coverageTypes ?? '') !== '' && payload.coverageTypes === initialCoverage.current) {
+        payload.coverageTypes = `${payload.coverageTypes} (preselected)`
+      }
+      const labels = missingLabels()
+      // a typed FEIN must not silently vanish from the story
+      if (feinTyped) labels.push('FEIN (entered, not included in a partial)')
+      Object.assign(payload, statusFields('partial', labels))
+      const urlenc = (to: string) => fetch(to, {
+        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ 'form-name': props.formName, ...payload }).toString(),
+      })
+      if (props.format === 'json') {
+        let captured = false
+        try {
+          const res = await fetch(props.endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+          if (res.ok) { const j = await res.json().catch(() => null); if (j && j.ok === true && j.stored !== false) captured = true }
+        } catch { /* network failure: fall through to the fallback */ }
+        if (!captured) {
+          if (!props.netlifyFallback) throw new Error('not stored')
+          const r = await urlenc(props.netlifyFallback)
+          if (!r.ok) throw new Error(String(r.status))
+        }
+      } else {
+        const res = await urlenc(props.endpoint)
+        if (!res.ok) throw new Error(String(res.status))
+      }
+      setPartialResult({ ok: true, text: PARTIAL_MESSAGE })
+      setPartialBtn('sent')
+    } catch {
+      setPartialResult({ ok: false, text: props.errorMessage ?? 'Something went wrong sending what you have. Please try again.' })
+      setPartialBtn('idle')
+    } finally { setBusy(false) }
+  }
 
   const set = (name: string, value: string) =>
     setV(prev => ({
@@ -312,6 +504,7 @@ export function QuoteForm(props: QuoteFormProps) {
       for (const q of legacyQs) payload[q.name] = lg[q.name] ?? ''
       if (attribution) { payload.traffic_source = attr.current.traffic_source; payload.landing_url = attr.current.landing_url }
       Object.assign(payload, props.extraFields ?? {})
+      Object.assign(payload, statusFields('complete', [])) // every send carries the status pair
       const json = props.format === 'json'
       const urlenc = (to: string) => fetch(to, {
         method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -333,6 +526,7 @@ export function QuoteForm(props: QuoteFormProps) {
         if (!res.ok) throw new Error(String(res.status)) // fetch resolves on 4xx/5xx: status says whether the lead was taken
       }
       setStatus('ok'); setMessage(props.successMessage ?? 'Thank you. We received your quote request and will be in touch within 24 hours.')
+      clearQuoteDraft() // a full submit clears the saved draft
       setV({ ...emptyQuote(), ...(props.defaults as Flat) }); setPf({}); setLg(legacyInit()); setTouched({})
       props.onSuccess?.()
     } catch {
@@ -346,6 +540,26 @@ export function QuoteForm(props: QuoteFormProps) {
       {attribution && <><input type="hidden" name="traffic_source" value={attrVals.traffic_source} readOnly />
         <input type="hidden" name="landing_url" value={attrVals.landing_url} readOnly /></>}
       <div style={{ display: 'none' }}><input name="bot-field" tabIndex={-1} autoComplete="off" /></div>
+
+      {/* Draft restore (partial-save rollout): the visitor chooses; autosave stays off until
+          they do, so their choice is respected. */}
+      {resumeOpen && resume && (
+        <div className="p-4 rounded-md border border-gray-300 text-sm" role="status" data-testid="resume-prompt">
+          <p>
+            <b>Continue where you left off?</b> Your answers from {new Date(resume.savedAt).toLocaleDateString()} are still on this device.
+          </p>
+          <div className="mt-3 flex flex-wrap gap-3">
+            <button type="button" data-testid="resume-continue" onClick={continueDraft}
+              className="min-h-[44px] px-4 py-2 rounded-md border-2 border-gray-400 font-semibold text-sm text-gray-900 bg-white hover:bg-gray-50">
+              Continue where I left off
+            </button>
+            <button type="button" data-testid="resume-start-over" onClick={startOver}
+              className="min-h-[44px] px-4 py-2 rounded-md border border-gray-400 font-semibold text-sm text-gray-700 bg-white hover:bg-gray-50">
+              Start over
+            </button>
+          </div>
+        </div>
+      )}
 
       {props.preface}
       {prefaceQs.length > 0 && (
@@ -363,6 +577,11 @@ export function QuoteForm(props: QuoteFormProps) {
           {select('entityType', 'Business entity', ENTITY_TYPES)}
           {text('businessStartDate', 'Date business started', { type: 'date' })}
           {opts.fein && text('fein', 'FEIN (XX-XXXXXXX)', { ph: '00-0000000', required: opts.feinRequired })}
+          {opts.fein && feinRestoreNote && !(v.fein ?? '').trim() && (
+            <p className="text-sm md:col-span-2" data-testid="fein-restore-note">
+              For your security the FEIN is not saved on this device — please type it again.
+            </p>
+          )}
           {text('email', 'Email', { type: 'email' })}{text('phone', 'Phone', { type: 'tel' })}
         </div>
       </section>
@@ -460,6 +679,30 @@ export function QuoteForm(props: QuoteFormProps) {
 
       {status !== 'idle' && <div className={status === 'ok' ? C.ok : C.bad} role="alert">{message}</div>}
       <button type="submit" disabled={busy} className={C.button}>{busy ? 'Sending...' : 'Request my quote'}</button>
+
+      {/* Partial send (partial-save rollout): a name plus a phone or an email is enough to
+          send what is filled so far. The result renders directly underneath and scrolls
+          into view; complete sends are unchanged. */}
+      {canPartial && !busy && status !== 'ok' && (
+        <div className="mt-3" data-testid="partial-after-contact">
+          <button type="button" data-testid="send-partial" disabled={partialBtn === 'sending'} onClick={() => { void sendPartial() }}
+            className="w-full min-h-[44px] px-6 py-3 text-base font-semibold rounded-md border-2 border-gray-400 text-gray-900 bg-white hover:bg-gray-50 disabled:opacity-50">
+            {partialBtn === 'sending' ? 'Sending...' : partialBtn === 'sent' ? 'Sent' : 'Send what I have so far'}
+          </button>
+          {partialResult && (
+            <div ref={partialResultRef} style={{ scrollMarginTop: '96px', scrollMarginBottom: '120px' }}
+              role={partialResult.ok ? 'status' : 'alert'} data-testid="partial-result"
+              className={`mt-3 px-4 py-3 rounded-md text-sm font-medium border ${partialResult.ok ? 'border-green-300 bg-green-50 text-green-800' : 'border-red-300 bg-red-50 text-red-700'}`}>
+              {partialResult.text}
+            </div>
+          )}
+        </div>
+      )}
+      {!canPartial && hasAnyAnswer && status === 'idle' && !busy && (
+        <p className="mt-3 text-sm" data-testid="partial-blocked-note">
+          Add your first and last name and a phone number or email, and you can send what you have so far.
+        </p>
+      )}
     </form>
   )
 }

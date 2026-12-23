@@ -99,6 +99,7 @@ export default function BppBusinessQuoteForm() {
       formName="quote"
       tradeName="Business"
       endpoint="/__forms.html"
+      errorMessage="Something went wrong. Please call us at 844-967-5247 or try again."
       extraFields={{ insurance_type: 'Business' }}
       options={{ yn: true, feinRequired: false }}
       tradeTypeOptions={BUSINESS_TYPES}
