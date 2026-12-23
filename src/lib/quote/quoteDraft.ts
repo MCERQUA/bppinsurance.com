@@ -5,6 +5,16 @@
 // FEIN / SSN / driver licence / date of birth / bank field must never be stored in the
 // browser draft) — the caller passes the site's sensitive keys and they are stripped here.
 // `step` stays supported for multi-step forms; the shared single-page wizard passes none.
+/** True when the draft holds at least one real answer - a value on any key other than
+ *  the preselected default coverageTypes. ONE check for the save path (never store a
+ *  defaults-only draft) and the read path (a defaults-only draft already on the device,
+ *  stored before this guard, never brings the resume prompt back). */
+export function draftHasRealAnswer(data: Record<string, string>): boolean {
+  return Object.entries(data ?? {}).some(
+    ([k, v]) => k !== "coverageTypes" && String(v ?? "").trim() !== "",
+  );
+}
+
 const KEY = "quote-draft-v1";
 const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
@@ -25,7 +35,7 @@ export function saveQuoteDraft(
       if (sensitiveKeys.includes(k)) continue; // never persisted, not even as ""
       if (typeof val === "string" && val !== "") clean[k] = val;
     }
-    if (Object.keys(clean).length === 0) return; // nothing worth storing
+    if (!draftHasRealAnswer(clean)) return; // nothing worth storing (also skips a defaults-only draft)
     const d: QuoteDraft = { savedAt: Date.now(), data: clean };
     if (typeof step === "number" && Number.isInteger(step) && step >= 0) d.step = step;
     window.localStorage.setItem(KEY, JSON.stringify(d));

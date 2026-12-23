@@ -17,7 +17,7 @@ import {
   sanitizeYn, validateQuote, oneYearAfter, labelFor, type Flat, type QuoteOptions,
 } from '@/lib/quote/quoteSpec'
 import { PARTIAL_MESSAGE, statusFields } from '@/lib/quote/partial'
-import { loadQuoteDraft, saveQuoteDraft, clearQuoteDraft, type QuoteDraft } from '@/lib/quote/quoteDraft'
+import { loadQuoteDraft, saveQuoteDraft, clearQuoteDraft, draftHasRealAnswer, type QuoteDraft } from '@/lib/quote/quoteDraft'
 
 export interface PrefaceQuestion {
   /** posted as `_info_<name>` */
@@ -210,7 +210,7 @@ export function QuoteForm(props: QuoteFormProps) {
   // Draft restore: the visitor chooses; autosave stays off until they do.
   useEffect(() => {
     const d = loadQuoteDraft()
-    if (d && Object.keys(d.data).length > 0) {
+    if (d && draftHasRealAnswer(d.data)) {
       setResume(d)
       setResumeOpen(true)
       return
@@ -227,9 +227,7 @@ export function QuoteForm(props: QuoteFormProps) {
     for (const [k, val] of Object.entries(lg)) flat[k] = String(val ?? '')
     for (const [k, val] of Object.entries(pf)) flat[`_info_${k}`] = String(val ?? '')
     for (const [k, val] of Object.entries(v)) flat[k] = String(val ?? '')
-    const worth = Object.entries(flat).some(([k, val]) => k !== 'coverageTypes' && String(val ?? '').trim() !== '')
-    if (!worth) return // nothing but the preselected default: no draft, so no resume prompt on a first visit
-    saveQuoteDraft(flat, SENSITIVE)
+    saveQuoteDraft(flat, SENSITIVE) // saveQuoteDraft itself refuses a defaults-only draft
   }, [v, pf, lg, status])
 
   const continueDraft = () => {
