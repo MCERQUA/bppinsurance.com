@@ -227,6 +227,8 @@ export function QuoteForm(props: QuoteFormProps) {
     for (const [k, val] of Object.entries(lg)) flat[k] = String(val ?? '')
     for (const [k, val] of Object.entries(pf)) flat[`_info_${k}`] = String(val ?? '')
     for (const [k, val] of Object.entries(v)) flat[k] = String(val ?? '')
+    const worth = Object.entries(flat).some(([k, val]) => k !== 'coverageTypes' && String(val ?? '').trim() !== '')
+    if (!worth) return // nothing but the preselected default: no draft, so no resume prompt on a first visit
     saveQuoteDraft(flat, SENSITIVE)
   }, [v, pf, lg, status])
 
